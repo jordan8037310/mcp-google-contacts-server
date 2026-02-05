@@ -9,11 +9,32 @@ from googleapiclient.discovery import build
 from google.auth.transport.requests import Request
 from googleapiclient.errors import HttpError
 
+import re
+
 from mcp_google_contacts_server.config import config
+
+# Regex pattern for validating Google People API resource names
+RESOURCE_NAME_PATTERN = re.compile(r'^people/[a-zA-Z0-9]+$')
 
 class GoogleContactsError(Exception):
     """Exception raised for errors in the Google Contacts service."""
     pass
+
+
+def _validate_resource_name(resource_name: str) -> None:
+    """Validate that a resource name matches the expected Google People API format.
+
+    Args:
+        resource_name: The resource name to validate (e.g., 'people/c123456')
+
+    Raises:
+        GoogleContactsError: If the resource name is invalid
+    """
+    if not resource_name or not RESOURCE_NAME_PATTERN.match(resource_name):
+        raise GoogleContactsError(
+            f"Invalid resource name format: '{resource_name}'. "
+            "Expected format: 'people/<alphanumeric_id>'"
+        )
 
 class GoogleContactsService:
     """Service to interact with Google Contacts API."""
@@ -139,14 +160,21 @@ class GoogleContactsService:
                         self.credentials_info, config.scopes)
                     creds = flow.run_local_server(port=0)
                 
-                # Save the credentials for future use
-                with open(token_path, 'w') as token:
-                    token.write(creds.to_json())
+                # Save the credentials for future use with restricted permissions
+                import stat
+                old_umask = os.umask(0o177)  # Only owner can read/write
+                try:
+                    with open(token_path, 'w') as token:
+                        token.write(creds.to_json())
+                    os.chmod(token_path, stat.S_IRUSR | stat.S_IWUSR)  # 0600
+                finally:
+                    os.umask(old_umask)
                     
-                # Output refresh token for environment variable setup
+                # Log that a new token was obtained, but never print the token itself
                 if creds.refresh_token:
-                    print("\nNew refresh token obtained. Consider setting this in your environment:")
-                    print(f"GOOGLE_REFRESH_TOKEN={creds.refresh_token}\n")
+                    print("\nNew refresh token obtained and saved to token file.")
+                    print("To use environment-based auth, copy the refresh_token value from:")
+                    print(f"  {token_path}\n")
             
             # Build and return the Google Contacts service
             return build('people', 'v1', credentials=creds)
@@ -238,6 +266,7 @@ class GoogleContactsService:
         """
         try:
             if identifier.startswith('people/'):
+                _validate_resource_name(identifier)
                 # Determine which API to use based on parameters
                 if use_directory_api:
                     # For directory contacts
@@ -306,10 +335,11 @@ class GoogleContactsService:
         except HttpError as error:
             raise GoogleContactsError(f"Error creating contact: {error}")
     
-    def update_contact(self, resource_name: str, given_name: Optional[str] = None, 
+    def update_contact(self, resource_name: str, given_name: Optional[str] = None,
                       family_name: Optional[str] = None, email: Optional[str] = None,
                       phone: Optional[str] = None) -> Dict:
         """Update an existing contact."""
+        _validate_resource_name(resource_name)
         try:
             # Get the etag for the contact first
             person = self.service.people().get(
@@ -359,6 +389,7 @@ class GoogleContactsService:
     
     def delete_contact(self, resource_name: str) -> Dict:
         """Delete a contact by resource name."""
+        _validate_resource_name(resource_name)
         try:
             self.service.people().deleteContact(
                 resourceName=resource_name
@@ -400,9 +431,7 @@ class GoogleContactsService:
             
             # Execute the request
             response = request.execute()
-            print("response; ", response)
 
-            
             # Process the results
             people = response.get('people', [])
             if not people:
